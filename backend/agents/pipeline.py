@@ -4,6 +4,7 @@ import json
 import pydantic
 from datetime import datetime, timezone
 
+from config import settings
 from models.schemas import ArgumentAnalysis, ArgumentStructure, DefenseOutput, AttackOutput, VerdictOutput
 from services.model_client import ModelClient
 from jobs.queue import JobQueue
@@ -98,15 +99,55 @@ Return ONLY valid JSON matching this schema. CRITICAL: You MUST independently ca
   "reasoning_summary": "A brief summary of how the score was decided based on the defense vs attack"
 }"""
 
-async def _robust_llm_call(model_client: ModelClient, system_prompt: str, user_prompt: str, temperature: float, max_tokens: int, schema_class):
+SYSTEM_PROMPT_ECO_BUNDLE = """You are ThesisDefender's adversarial analysis engine.
+Perform THREE distinct steps for the user's argument in a single JSON response:
+1. structure: Extract the single central claim and implicit unstated assumptions.
+2. defense: Steel-man the argument into its strongest possible form (do not strawman).
+3. attack: Attack the steel-manned defense with 3 distinct, varied counterpoints (causality, data quality, scope, counterexamples). Do not invent flaws where none exist.
+
+Target 60-120 words per paragraph. Be concise and avoid repetition.
+
+Return ONLY valid JSON matching this exact schema:
+{
+  "structure": {
+    "main_claim": "The single central assertion in one clear sentence",
+    "assumptions": ["Unstated premise 1", "Unstated premise 2"]
+  },
+  "defense": {
+    "best_defense": "A robust paragraph presenting the absolute strongest version of the argument",
+    "supporting_points": ["Strong supporting logic 1", "Strong supporting logic 2", "Strong supporting logic 3"]
+  },
+  "attack": {
+    "strongest_attack": "A powerful counterargument specifically targeting the defense's steel-man",
+    "counterpoints": ["Specific flaw 1", "Specific flaw 2", "Specific flaw 3"]
+  }
+}"""
+
+class EcoBundleOutput(pydantic.BaseModel):
+    structure: ArgumentStructure
+    defense: DefenseOutput
+    attack: AttackOutput
+
+async def _robust_llm_call(
+    model_client: ModelClient,
+    system_prompt: str,
+    user_prompt: str,
+    temperature: float,
+    max_tokens: int,
+    schema_class,
+    role: str | None = None,
+):
     for attempt in range(3):
         try:
-            data = await model_client.complete_json(
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                temperature=temperature,
-                max_tokens=max_tokens
-            )
+            call_kwargs = {
+                "system_prompt": system_prompt,
+                "user_prompt": user_prompt,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+            }
+            if role is not None:
+                call_kwargs["role"] = role
+            data = await model_client.complete_json(**call_kwargs)
             if not data:
                 raise ValueError("Empty response received")
             return schema_class.model_validate(data)
@@ -116,13 +157,92 @@ async def _robust_llm_call(model_client: ModelClient, system_prompt: str, user_p
             logger.warning(f"LLM call failed (attempt {attempt+1}), retrying: {e}")
             system_prompt += f"\n\nCRITICAL: Previous response failed validation: {str(e)}. Return ONLY valid JSON matching the schema."
 
+async def run_analysis_eco(
+    job_id: str,
+    argument: str,
+    model_client: ModelClient,
+    queue: JobQueue,
+) -> ArgumentAnalysis | None:
+    """2-call eco pipeline: Call 1 builds structure+defense+attack; Call 2 runs Judge independently."""
+    start_time = time.time()
+    try:
+        await queue.update_job(
+            job_id,
+            status="defending",
+            current_step=1,
+            current_step_label="Eco mode: Extracting claim, building defense & attack..."
+        )
+        bundle = await _robust_llm_call(
+            model_client,
+            SYSTEM_PROMPT_ECO_BUNDLE,
+            f"Argument to analyze:\n\n{argument}",
+            0.3,
+            2600,
+            EcoBundleOutput,
+            role="defense",
+        )
+
+        await queue.update_job(
+            job_id,
+            status="judging",
+            current_step=4,
+            current_step_label="Judge: Assigning verdict and score..."
+        )
+        verdict = await _robust_llm_call(
+            model_client,
+            SYSTEM_PROMPT_JUDGE,
+            build_judge_user_prompt(argument, bundle.structure, bundle.defense, bundle.attack),
+            0.0,
+            2400,
+            VerdictOutput,
+            role="judge",
+        )
+
+        processing_time_ms = int((time.time() - start_time) * 1000)
+        analysis = ArgumentAnalysis(
+            job_id=job_id,
+            original_argument=argument,
+            structure=bundle.structure,
+            defense=bundle.defense,
+            attack=bundle.attack,
+            verdict=verdict,
+            total_llm_calls=2,
+            processing_time_ms=processing_time_ms,
+            analysis_timestamp=datetime.now(timezone.utc)
+        )
+
+        await queue.update_job(
+            job_id,
+            status="complete",
+            result=analysis.model_dump(),
+            current_step=4,
+            current_step_label="Complete"
+        )
+        return analysis
+    except Exception as e:
+        logger.exception(f"Eco analysis job {job_id} failed: {str(e)}")
+        await queue.update_job(
+            job_id,
+            status="failed",
+            error_message=str(e)
+        )
+        return None
+
 async def run_analysis(
     job_id: str,
     argument: str,
     model_client: ModelClient,
     foundry_client,  # Ignored, kept for signature compatibility
-    queue: JobQueue
+    queue: JobQueue,
+    cache_key: str | None = None,
+    cache_ttl_seconds: int = 86400,
 ) -> None:
+    if settings.ECO_MODE:
+        analysis = await run_analysis_eco(job_id, argument, model_client, queue)
+        if analysis is not None and cache_key and hasattr(queue, "set_cached_result"):
+            await queue.set_cached_result(cache_key, analysis, ttl_seconds=cache_ttl_seconds)
+        return
+
     start_time = time.time()
     try:
         # Step 1: Orchestrator
@@ -139,7 +259,8 @@ async def run_analysis(
             f"Argument to analyze:\n\n{argument}",
             0.1,
             2000,
-            ArgumentStructure
+            ArgumentStructure,
+            role="orchestrator",
         )
 
         # Step 2: Defense Counsel
@@ -156,7 +277,8 @@ async def run_analysis(
             build_defense_user_prompt(argument, structure),
             0.3,
             3000,
-            DefenseOutput
+            DefenseOutput,
+            role="defense",
         )
 
         # Step 3: Prosecutor
@@ -173,7 +295,8 @@ async def run_analysis(
             build_prosecutor_user_prompt(argument, structure, defense),
             0.3,
             3000,
-            AttackOutput
+            AttackOutput,
+            role="prosecutor",
         )
 
         # Step 4: Judge
@@ -190,7 +313,8 @@ async def run_analysis(
             build_judge_user_prompt(argument, structure, defense, attack),
             0.0,
             4000,
-            VerdictOutput
+            VerdictOutput,
+            role="judge",
         )
         
         processing_time_ms = int((time.time() - start_time) * 1000)
@@ -214,6 +338,8 @@ async def run_analysis(
             current_step=4,
             current_step_label="Complete"
         )
+        if cache_key and hasattr(queue, "set_cached_result"):
+            await queue.set_cached_result(cache_key, analysis, ttl_seconds=cache_ttl_seconds)
 
     except Exception as e:
         logger.exception(f"Analysis job {job_id} failed: {str(e)}")
